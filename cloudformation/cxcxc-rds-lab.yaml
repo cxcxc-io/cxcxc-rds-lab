@@ -1,0 +1,219 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  cxcxc-rds-lab - network and one EC2 host with PostgreSQL client tools, used to
+  reach a private Amazon RDS database. RDS itself is created by hand in the course.
+
+# 這份範本會建立：
+#   1. 一張 VPC：一個公有子網路（放 EC2）、兩個私有子網路（之後放 RDS）
+#   2. 一台 EC2：裝好 psql、pg_restore、pgbench，RDS 外面連不到，要從這台連進去
+#   3. EC2 的角色：可以用 Session Manager 連進去，不用開 22 埠
+# 這份範本不建立 RDS、DB 子網路群組、RDS 的安全群組，這三樣由學員在主控台建立。
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues: [t3.micro, t3.small]
+    Description: EC2 instance type (x86)
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI. Keep the default.
+
+Resources:
+  # ---------- 網路 ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: cxcxc-rds-vpc }
+        - { Key: Project, Value: cxcxc-rds-lab }
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: cxcxc-rds-igw }
+        - { Key: Project, Value: cxcxc-rds-lab }
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.20.0.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - { Key: Name, Value: cxcxc-rds-public1 }
+        - { Key: Project, Value: cxcxc-rds-lab }
+
+  # RDS 的子網路群組至少要兩個可用區域，所以私有子網路建兩個
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: 10.20.10.0/24
+      Tags:
+        - { Key: Name, Value: cxcxc-rds-private1 }
+        - { Key: Project, Value: cxcxc-rds-lab }
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: 10.20.11.0/24
+      Tags:
+        - { Key: Name, Value: cxcxc-rds-private2 }
+        - { Key: Project, Value: cxcxc-rds-lab }
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: cxcxc-rds-public-rt }
+        - { Key: Project, Value: cxcxc-rds-lab }
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  # 私有子網路的路由表不接網際網路閘道，外面連不進來
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: cxcxc-rds-private-rt }
+        - { Key: Project, Value: cxcxc-rds-lab }
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------- EC2 的安全群組與角色 ----------
+  # 沒有任何輸入規則：用 Session Manager 連線，不用開 22 埠
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: cxcxc-app-sg
+      GroupDescription: App host for cxcxc-rds-lab. No inbound rules.
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 0.0.0.0/0, Description: Allow all outbound }
+      Tags:
+        - { Key: Name, Value: cxcxc-app-sg }
+        - { Key: Project, Value: cxcxc-rds-lab }
+
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        # 只能讀 RDS 自動保管的主密碼，讀不到其他祕密
+        - PolicyName: ReadRdsMasterSecret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:rds!db-*"
+      Tags:
+        - { Key: Project, Value: cxcxc-rds-lab }
+
+  AppInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref AppRole]
+
+  # ---------- 連線用的主機 ----------
+  AppHost:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - PublicDefaultRoute
+      - PublicSubnet1RouteTableAssociation
+    # 等工具真的裝好，堆疊才會顯示 CREATE_COMPLETE
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT10M
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref AppInstanceProfile
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds: [!Ref AppSecurityGroup]
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 10, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+      PropagateTagsToVolumeOnCreation: true
+      Tags:
+        - { Key: Name, Value: cxcxc-app-host }
+        - { Key: Project, Value: cxcxc-rds-lab }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          # 開機紀錄在 /var/log/cxcxc-setup.log
+          exec > /var/log/cxcxc-setup.log 2>&1
+          set -euxo pipefail
+          # 不管成功或失敗都回報給 CloudFormation，失敗時堆疊不用等到逾時
+          trap '/opt/aws/bin/cfn-signal -e $? --stack ${AWS::StackName} --resource AppHost --region ${AWS::Region}' EXIT
+
+          # postgresql18：psql、pg_dump、pg_restore；contrib：pgbench（壓測工具）
+          dnf install -y git postgresql18 postgresql18-contrib
+          psql --version
+          pg_restore --version
+          pgbench --version
+
+Outputs:
+  AppInstanceId:
+    Description: EC2 host. Connect with Session Manager.
+    Value: !Ref AppHost
+  VpcId:
+    Description: Choose this VPC when creating the DB subnet group and RDS security group.
+    Value: !Ref Vpc
+  PrivateSubnetIds:
+    Description: Choose these two subnets for the DB subnet group.
+    Value: !Join [", ", [!Ref PrivateSubnet1, !Ref PrivateSubnet2]]
+  AppSecurityGroupId:
+    Description: Allow 5432 from this security group only.
+    Value: !Ref AppSecurityGroup
+  AppRoleName:
+    Description: Role used by the EC2 host. IAM database authentication policy goes here.
+    Value: !Ref AppRole
