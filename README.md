@@ -1,6 +1,6 @@
 # cxcxc-rds-lab
 
-雲育鏈「A09 資料庫上雲：RDS for PostgreSQL」課程的練習檔案（課名暫定）。
+雲育鏈課程「雲端必備技能 - 資料庫上雲的主流路線-Amazon RDS」的練習檔案。
 
 上一門資料庫課留下一份課程評論的備份檔。這門課用它把 100 萬筆評論放上 Amazon RDS，再一件一件確認：哪些事交給 AWS、哪些還是要自己顧。沒上過前一門課也能直接開始。
 
@@ -56,7 +56,7 @@ EC2、公有 IP、RDS、Secrets Manager 代管的密碼、快照都會收費，�
 ## 清理順序
 
 1. 有唯讀複本就先刪複本，等 `cxcxc-reviews-db` 回到「可用」再刪它。不需要資料就不要留快照和自動備份。留了快照，用完也要刪。
-2. 刪除 CloudWatch 警示和 SNS 主題。
+2. 自己有另外建 CloudWatch 警示和 SNS 主題才需要刪，課程主線不會建。
 3. 在 EC2 的 IAM 角色刪掉內嵌政策 `ConnectReviewsDb`。有做 IAM 資料庫驗證才會有。
 4. 刪除資料庫子網路群組 `cxcxc-rds-subnets` 和安全群組 `cxcxc-rds-sg`。這兩個沒刪，堆疊會刪不掉 VPC。
 5. 刪除 CloudFormation 堆疊 `cxcxc-rds-lab`。
