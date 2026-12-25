@@ -24,15 +24,24 @@
    git clone https://github.com/cxcxc-io/cxcxc-rds-lab.git
    ```
 
-4. 設定好連線資訊後，先建應用帳號，再還原：
+4. 設定好連線資訊後，先還原，再建應用帳號：
 
    ```
-   psql -c "CREATE ROLE cxcxc_app LOGIN;"
-   pg_restore -d reviews cxcxc-rds-lab/backup/reviews.dump
+   pg_restore --no-privileges -d reviews cxcxc-rds-lab/backup/reviews.dump
    psql -c "ANALYZE reviews;" -c "SELECT count(*) FROM reviews;"
    ```
 
-   會看到 1000000。先建帳號是因為備份檔裡有給 `cxcxc_app` 的權限，帳號不存在會出現 `role "cxcxc_app" does not exist`。
+   會看到 1000000。備份檔裡帶著原本給 `cxcxc_app` 的權限，`--no-privileges` 會略過這一段，所以不用先建帳號。
+
+5. 建應用帳號，只給需要的權限：
+
+   ```
+   psql -c "CREATE ROLE cxcxc_app LOGIN;"
+   psql -c "\password cxcxc_app"
+   psql -c "GRANT SELECT, INSERT, UPDATE ON reviews TO cxcxc_app;"
+   ```
+
+   沒有執行 `GRANT` 之前，用 `cxcxc_app` 新增評論會出現 `permission denied for table reviews`。
 
 ## 備份檔的內容
 
@@ -42,4 +51,14 @@
 
 ## 費用提醒
 
-EC2、公有 IP、RDS、快照都會收費。做完照課程最後一個單元清理，RDS 要先刪，再刪 CloudFormation 堆疊。
+EC2、公有 IP、RDS、Secrets Manager 代管的密碼、快照都會收費，放著不用也會。當天不接著做，就照下面的順序清掉，下次再重建。
+
+## 清理順序
+
+1. 有唯讀複本就先刪複本，等 `cxcxc-reviews-db` 回到「可用」再刪它。不需要資料就不要留快照和自動備份。留了快照，用完也要刪。
+2. 刪除 CloudWatch 警示和 SNS 主題。
+3. 在 EC2 的 IAM 角色刪掉內嵌政策 `ConnectReviewsDb`。有做 IAM 資料庫驗證才會有。
+4. 刪除資料庫子網路群組 `cxcxc-rds-subnets` 和安全群組 `cxcxc-rds-sg`。這兩個沒刪，堆疊會刪不掉 VPC。
+5. 刪除 CloudFormation 堆疊 `cxcxc-rds-lab`。
+6. 到 S3 看有沒有 `cf-templates` 開頭的儲存貯體，那是上傳範本時自動建立的。裡面的 `cxcxc-rds-lab.yaml` 可以刪；儲存貯體沒有別的檔案才刪。
+7. 建複本時如果開著 Enhanced Monitoring，IAM 會多一個 `rds-monitoring-role`，沒有其他用途就刪掉。
